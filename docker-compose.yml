@@ -1,0 +1,43 @@
+version: '3.9'
+
+services:
+  # ==========================================================================
+  # 1. MYSQL 8.4 — Multi-Database Instance (Peternakan, Kurir, Processor, Retailer)
+  # ==========================================================================
+  mysql:
+    image: mysql:8.4
+    container_name: smartpoultry-mysql
+    restart: unless-stopped
+    command: --lower-case-table-names=1 --character-set-server=utf8mb4 --collation-server=utf8mb4_general_ci
+    environment:
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+      MYSQL_ROOT_PASSWORD: ""
+      TZ: Asia/Jakarta
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./DBSmartPoultry:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ==========================================================================
+  # 2. EVM BLOCKCHAIN NODE (Hardhat Network / Local RPC)
+  #    Can be replaced by Polygon Amoy / Sepolia / Base Sepolia RPC in .env
+  # ==========================================================================
+  evm-node:
+    image: node:20-alpine
+    container_name: smartpoultry-evm-node
+    working_dir: /app/blockchain
+    restart: unless-stopped
+    volumes:
+      - ./blockchain:/app/blockchain
+    command: sh -c "npm install && npx hardhat node --hostname 0.0.0.0"
+    ports:
+      - "8545:8545"
+
+volumes:
+  mysql_data:

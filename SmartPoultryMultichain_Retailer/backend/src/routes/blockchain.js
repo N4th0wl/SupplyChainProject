@@ -1,0 +1,182 @@
+const express = require('express');
+const router = express.Router();
+const { BlockchainIdentity, LedgerRetailer, Order, sequelize } = require('../models');
+const blockchain = require('../utils/blockchain');
+const { authMiddleware } = require('../middlewares/auth');
+const crossChain = require('../config/crossChainDatabase');
+
+// GET /api/blockchain/overview
+router.get('/overview', authMiddleware, async (req, res) => {
+    try {
+        const whereRetailer = req.user.idRetailer ? 'AND bi.IdRetailer = :idRetailer' : '';
+        const chains = await sequelize.query(`
+            SELECT bi.*, o.KodeOrder, o.NamaProcessor, o.NamaProduk, o.TanggalOrder,
+                   (SELECT COUNT(*) FROM ledger_retailer lr WHERE lr.IdIdentity = bi.IdIdentity) AS ActualBlockCount
+            FROM blockchainidentity bi
+            LEFT JOIN orders o ON bi.IdOrder = o.IdOrder
+            WHERE 1=1 ${whereRetailer}
+            ORDER BY bi.CreatedAt DESC
+        `, {
+            type: sequelize.QueryTypes.SELECT,
+            replacements: req.user.idRetailer ? { idRetailer: req.user.idRetailer } : {}
+        });
+
+        const totalBlocks = chains.reduce((sum, c) => sum + (Number(c.ActualBlockCount) || 0), 0);
+
+        res.json({
+            totalChains: chains.length,
+            activeChains: chains.filter(c => c.StatusChain === 'ACTIVE').length,
+            completedChains: chains.filter(c => c.StatusChain === 'COMPLETED').length,
+            failedChains: chains.filter(c => c.StatusChain === 'FAILED').length,
+            totalBlocks,
+            chains,
+        });
+    } catch (error) {
+        console.error('Get overview error:', error);
+        res.status(500).json({ message: 'Gagal mengambil overview blockchain.' });
+    }
+});
+
+// GET /api/blockchain/evm-status
+router.get('/evm-status', authMiddleware, async (req, res) => {
+    try {
+        const status = await blockchain.getEvmStatus();
+        res.json(status);
+    } catch (error) {
+        res.status(500).json({ connected: false, error: error.message });
+    }
+});
+
+// GET /api/blockchain
+router.get('/', authMiddleware, async (req, res) => {
+    try {
+        const where = req.user.idRetailer ? { IdRetailer: req.user.idRetailer } : {};
+        const identities = await BlockchainIdentity.findAll({
+            where,
+            include: [{ model: Order, as: 'order', attributes: ['KodeOrder', 'NamaProcessor', 'NamaProduk'] }],
+            order: [['CreatedAt', 'DESC']],
+        });
+        res.json({ data: identities });
+    } catch (error) {
+        console.error('Get blockchain error:', error);
+        res.status(500).json({ message: 'Gagal mengambil data blockchain.' });
+    }
+});
+
+// GET /api/blockchain/:id/blocks
+router.get('/:id/blocks', authMiddleware, async (req, res) => {
+    try {
+        const blocks = await sequelize.query(`
+            SELECT lr.IdBlock, lr.KodeBlock, lr.BlockIndex, lr.TipeBlock, lr.PreviousHash, lr.CurrentHash,
+                   lr.DataPayload, lr.Nonce, lr.StatusBlock, lr.CreatedAt, lr.ValidatedAt
+            FROM ledger_retailer lr
+            WHERE lr.IdIdentity = :idIdentity
+            ORDER BY lr.BlockIndex ASC
+        `, {
+            replacements: { idIdentity: req.params.id },
+            type: sequelize.QueryTypes.SELECT
+        });
+
+        const parsedBlocks = blocks.map(b => {
+            let payload = b.DataPayload;
+            if (typeof payload === 'string') {
+                try { payload = JSON.parse(payload); } catch (e) { /* noop */ }
+            }
+            return { ...b, DataPayload: payload };
+        });
+
+        res.json({ data: parsedBlocks });
+    } catch (error) {
+        console.error('Get blocks error:', error);
+        res.status(500).json({ message: 'Gagal mengambil data block.' });
+    }
+});
+
+// GET /api/blockchain/:id/validate
+router.get('/:id/validate', authMiddleware, async (req, res) => {
+    try {
+        const result = await blockchain.validateChain(sequelize, req.params.id);
+        res.json({ data: result });
+    } catch (error) {
+        console.error('Validate chain error:', error);
+        res.status(500).json({ message: 'Gagal memvalidasi chain.' });
+    }
+});
+
+// GET /api/blockchain/:id/trace
+router.get('/:id/trace', authMiddleware, async (req, res) => {
+    try {
+        const data = await blockchain.getTraceabilityData(sequelize, req.params.id);
+        if (!data) return res.status(404).json({ message: 'Chain tidak ditemukan.' });
+        res.json({ data });
+    } catch (error) {
+        console.error('Trace error:', error);
+        res.status(500).json({ message: 'Gagal melakukan traceability.' });
+    }
+});
+
+// GET /api/blockchain/upstream-chain/:kodePengiriman — fetch upstream kurir chain info
+router.get('/upstream-chain/:kodePengiriman', authMiddleware, async (req, res) => {
+    try {
+        const kodePengiriman = req.params.kodePengiriman;
+        let kurirData = null;
+
+        try {
+            const connected = await crossChain.testKurirConnection();
+            if (connected) {
+                const blocks = await crossChain.getKurirBlocks(kodePengiriman);
+                if (blocks && blocks.length > 0) {
+                    kurirData = {
+                        kodePengiriman,
+                        blocks,
+                        totalBlocks: blocks.length,
+                        latestBlockHash: blocks[blocks.length - 1].CurrentHash,
+                        found: true,
+                    };
+                }
+            }
+        } catch (crossChainError) {
+            console.log('Cross-chain kurir fetch failed:', crossChainError.message);
+        }
+
+        if (!kurirData) {
+            return res.json({
+                data: { found: false, message: 'Data chain kurir tidak ditemukan.' }
+            });
+        }
+
+        res.json({ data: kurirData });
+    } catch (error) {
+        console.error('Kurir chain fetch error:', error);
+        res.status(500).json({ message: 'Gagal mengambil data chain kurir.' });
+    }
+});
+
+// GET /api/blockchain/cross-chain-status — Check cross-chain DB connections
+router.get('/cross-chain-status', authMiddleware, async (req, res) => {
+    try {
+        const status = await crossChain.testAllConnections();
+        res.json({
+            retailer: true,
+            peternakan: status.peternakan,
+            kurir: status.kurir,
+            processor: status.processor
+        });
+    } catch (error) {
+        console.error('Cross-chain status error:', error);
+        res.status(500).json({ message: 'Gagal memeriksa status cross-chain.' });
+    }
+});
+
+// GET /api/blockchain/unified-chain/:id — Get unified chain view for a retailer identity
+router.get('/unified-chain/:id', authMiddleware, async (req, res) => {
+    try {
+        const data = await crossChain.getUnifiedChainByOrder(sequelize, parseInt(req.params.id, 10));
+        res.json(data);
+    } catch (error) {
+        console.error('Unified chain error:', error);
+        res.status(500).json({ message: 'Gagal mengambil data unified chain.' });
+    }
+});
+
+module.exports = router;
